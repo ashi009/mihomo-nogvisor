@@ -1,0 +1,88 @@
+// Standalone kernel test. No pins or host-interface attachments.
+package main
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"runtime"
+	"syscall"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
+	"golang.org/x/sys/unix"
+)
+
+func check() error {
+	spec, err := ebpf.LoadCollectionSpec(os.Args[1])
+	if err != nil {
+		return err
+	}
+	coll, err := ebpf.NewCollection(spec)
+	if err != nil {
+		return fmt.Errorf("load: %+v", err)
+	}
+	defer coll.Close()
+	prog := coll.Programs["classify"]
+	// A minimal Ethernet/IPv4 packet for BPF_PROG_TEST_RUN with no socket.
+	packet := make([]byte, 64)
+	packet[12], packet[14], packet[17], packet[22], packet[23] = 8, 0x45, 50, 64, 17
+	copy(packet[26:], []byte{192, 0, 2, 2})
+	ip := [4]byte{198, 51, 100, 5}
+	copy(packet[30:], ip[:])
+	for _, c := range []struct {
+		name       string
+		expiry     uint64
+		mark, want uint32
+	}{
+		{"miss", 0, 0, 0}, {"capture", ^uint64(0), 0x400000, 0x400000},
+		{"direct", ^uint64(0), 0x200000, 0x200000}, {"expired", 1, 0x200000, 0},
+	} {
+		if c.expiry != 0 {
+			value := struct {
+				Expiry    uint64
+				Mark, Pad uint32
+			}{c.expiry, c.mark, 0}
+			if err := coll.Maps["mh_dns4"].Update(ip, value, ebpf.UpdateAny); err != nil {
+				return err
+			}
+		}
+		var ctx [256]byte
+		ret, err := prog.Run(&ebpf.RunOptions{Data: packet, ContextOut: &ctx})
+		if err != nil {
+			return fmt.Errorf("test run: %w", err)
+		}
+		got := binary.NativeEndian.Uint32(ctx[8:12])
+		if ret != ^uint32(0) || got != c.want {
+			return fmt.Errorf("%s: retval %x mark %x want %x", c.name, ret, got, c.want)
+		}
+		fmt.Printf("PASS %s mark=%#x\n", c.name, got)
+	}
+	runtime.LockOSThread()
+	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+		if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.EPERM) {
+			fmt.Printf("SKIP TCX attachment: private netns unavailable: %v\n", err)
+			return nil
+		}
+		return err
+	}
+	iface, err := net.InterfaceByName("lo")
+	if err != nil {
+		return err
+	}
+	attached, err := link.AttachTCX(link.TCXOptions{Interface: iface.Index, Program: prog, Attach: ebpf.AttachTCXIngress})
+	if err != nil {
+		return fmt.Errorf("private loopback TCX: %w", err)
+	}
+	defer attached.Close()
+	fmt.Println("PASS TCX attachment on private loopback")
+	return nil
+}
+func main() {
+	if err := check(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}

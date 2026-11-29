@@ -1,0 +1,30 @@
+table inet mihomo {
+ DNS_SETS
+ chain capture {
+    meta l4proto tcp ct mark set ct mark | 0x100
+    meta mark set meta mark | 0x100
+    meta l4proto { tcp, udp } tproxy ip to 10.66.0.1:7893 accept
+ }
+ chain bypass {
+    meta l4proto tcp ct mark set ct mark | 0x200
+    accept
+ }
+ chain pre {
+    type filter hook prerouting priority mangle; policy accept;
+    iifname != "br-lan" accept
+    ip saddr != 10.66.0.0/24 accept
+    meta l4proto != { tcp, udp } accept
+    th dport 53 accept
+    udp dport { 443, 8443 } accept
+    meta l4proto tcp ct mark & 0x100 != 0 goto capture
+    meta l4proto tcp ct mark & 0x200 != 0 goto bypass
+    ip daddr { 10.0.0.0/8, 198.51.100.3 } goto bypass
+    DECISIONS
+    th dport { 22, 80, 443, 8080, 8443 } goto capture
+    goto bypass
+ }
+ chain dns {
+    type nat hook prerouting priority dstnat; policy accept;
+    iifname "br-lan" ip saddr 10.66.0.0/24 meta l4proto { tcp, udp } th dport 53 redirect to :1053
+ }
+}

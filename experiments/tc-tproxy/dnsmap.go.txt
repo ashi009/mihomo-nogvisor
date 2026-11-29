@@ -1,0 +1,68 @@
+package dnsmap
+
+import (
+	"bytes"
+	_ "embed"
+	"fmt"
+	"net"
+	"net/netip"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
+	"golang.org/x/sys/unix"
+)
+
+//go:embed classify.o
+var program []byte
+
+var (
+	collection *ebpf.Collection
+	ingress    link.Link
+)
+
+func Attach(name string) error {
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		return err
+	}
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(program))
+	if err != nil {
+		return err
+	}
+	collection, err = ebpf.NewCollection(spec)
+	if err != nil {
+		return fmt.Errorf("load classifier: %+v", err)
+	}
+	ingress, err = link.AttachTCX(link.TCXOptions{
+		Interface: iface.Index, Program: collection.Programs["classify"], Attach: ebpf.AttachTCXIngress,
+	})
+	if err != nil {
+		collection.Close()
+	}
+	return err
+}
+
+func Publish(ttls map[netip.Addr]uint32, direct bool) error {
+	if collection == nil {
+		return fmt.Errorf("tc classifier is not attached")
+	}
+	var now unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &now); err != nil {
+		return err
+	}
+	mark := uint32(0x400000)
+	if direct {
+		mark = 0x200000
+	}
+	for addr, ttl := range ttls {
+		value := struct {
+			Expiry uint64
+			Mark   uint32
+			Pad    uint32
+		}{uint64(now.Nano()) + uint64(max(ttl, 1))*1_000_000_000, mark, 0}
+		if err := collection.Maps["mh_dns4"].Update(addr.As4(), value, ebpf.UpdateAny); err != nil {
+			return fmt.Errorf("update DNS decision: %w", err)
+		}
+	}
+	return nil
+}

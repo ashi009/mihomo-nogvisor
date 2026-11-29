@@ -1,0 +1,19 @@
+package sing_tun
+
+import (
+	"errors"
+
+	"github.com/metacubex/mihomo/adapter/inbound"
+	C "github.com/metacubex/mihomo/constant"
+	LC "github.com/metacubex/mihomo/listener/config"
+)
+
+type Listener struct{}
+
+func New(LC.Tun, C.Tunnel, ...inbound.Addition) (*Listener, error) {
+	return nil, errors.New("TUN inbound excluded from TPROXY experiment")
+}
+func (*Listener) Config() LC.Tun  { return LC.Tun{} }
+func (*Listener) Address() string { return "" }
+func (*Listener) OnReload()       {}
+func (*Listener) Close() error    { return nil }
