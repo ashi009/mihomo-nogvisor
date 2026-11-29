@@ -1,0 +1,450 @@
+--- a/config/config.go
++++ b/config/config.go
+@@ -23,7 +23,6 @@
+ 	"github.com/metacubex/mihomo/component/age"
+ 	"github.com/metacubex/mihomo/component/auth"
+ 	"github.com/metacubex/mihomo/component/cidr"
+-	"github.com/metacubex/mihomo/component/fakeip"
+ 	"github.com/metacubex/mihomo/component/geodata"
+ 	"github.com/metacubex/mihomo/component/process"
+ 	"github.com/metacubex/mihomo/component/resolver"
+@@ -171,11 +170,7 @@
+ 	CacheAlgorithm        string
+ 	CacheMaxSize          int
+ 	FakeIPRange           netip.Prefix
+-	FakeIPPool            *fakeip.Pool
+ 	FakeIPRange6          netip.Prefix
+-	FakeIPPool6           *fakeip.Pool
+-	FakeIPSkipper         *fakeip.Skipper
+-	FakeIPTTL             int
+ 	NameServerPolicy      []dns.Policy
+ 	ProxyServerNameserver []dns.NameServer
+ 	ProxyServerPolicy     []dns.Policy
+@@ -1454,6 +1449,9 @@
+ 
+ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS, error) {
+ 	cfg := rawCfg.DNS
++	if cfg.EnhancedMode == C.DNSFakeIP {
++		return nil, errors.New("fake-ip DNS mode is unavailable in this build")
++	}
+ 	if cfg.Enable && len(cfg.NameServer) == 0 {
+ 		return nil, fmt.Errorf("if DNS configuration is turned on, NameServer cannot be empty")
+ 	}
+@@ -1546,68 +1544,6 @@
+ 		}
+ 	}
+ 
+-	if cfg.EnhancedMode == C.DNSFakeIP {
+-		var fakeIPDomainSetBuilder *trie.DomainSetBuilder
+-		if cfg.FakeIPFilterMode != C.FilterRule && len(dnsCfg.Fallback) != 0 {
+-			fakeIPDomainSetBuilder = &trie.DomainSetBuilder{}
+-			for _, fb := range dnsCfg.Fallback {
+-				if net.ParseIP(fb.Addr) != nil {
+-					continue
+-				}
+-				if err := fakeIPDomainSetBuilder.Insert(fb.Addr); err != nil {
+-					log.Warnln("skip fallback nameserver in fake-ip filter: %s", err)
+-				}
+-			}
+-		}
+-
+-		skipper := &fakeip.Skipper{Mode: cfg.FakeIPFilterMode}
+-
+-		if cfg.FakeIPFilterMode == C.FilterRule {
+-			rules, err := parseFakeIPRules(cfg.FakeIPFilter, ruleProviders)
+-			if err != nil {
+-				return nil, err
+-			}
+-			skipper.Rules = rules
+-		} else {
+-			host, err := parseDomain(cfg.FakeIPFilter, fakeIPDomainSetBuilder, "dns.fake-ip-filter", ruleProviders)
+-			if err != nil {
+-				return nil, err
+-			}
+-			skipper.Host = host
+-		}
+-
+-		dnsCfg.FakeIPSkipper = skipper
+-		dnsCfg.FakeIPTTL = cfg.FakeIPTTL
+-
+-		if dnsCfg.FakeIPRange.IsValid() {
+-			pool, err := fakeip.New(fakeip.Options{
+-				IPNet:       dnsCfg.FakeIPRange,
+-				Size:        1000,
+-				Persistence: rawCfg.Profile.StoreFakeIP,
+-			})
+-			if err != nil {
+-				return nil, err
+-			}
+-			dnsCfg.FakeIPPool = pool
+-		}
+-
+-		if dnsCfg.FakeIPRange6.IsValid() {
+-			pool6, err := fakeip.New(fakeip.Options{
+-				IPNet:       dnsCfg.FakeIPRange6,
+-				Size:        1000,
+-				Persistence: rawCfg.Profile.StoreFakeIP,
+-			})
+-			if err != nil {
+-				return nil, err
+-			}
+-			dnsCfg.FakeIPPool6 = pool6
+-		}
+-
+-		if dnsCfg.FakeIPPool == nil && dnsCfg.FakeIPPool6 == nil {
+-			return nil, errors.New("disallow `fake-ip-range` and `fake-ip-range6` both empty with fake-ip mode")
+-		}
+-	}
+-
+ 	if len(cfg.Fallback) != 0 {
+ 		if cfg.FallbackFilter.GeoIP {
+ 			matcher, err := RC.NewGEOIP(cfg.FallbackFilter.GeoIPCode, "dns.fallback-filter.geoip", false, true)
+@@ -1656,55 +1592,6 @@
+ 	}
+ 
+ 	return dnsCfg, nil
+-}
+-
+-func parseFakeIPRules(rawRules []string, ruleProviders map[string]P.RuleProvider) ([]C.Rule, error) {
+-	var rules []C.Rule
+-
+-	for idx, line := range rawRules {
+-		tp, payload, action, params := RC.ParseRulePayload(line, true)
+-
+-		action = strings.ToLower(action)
+-		if action != fakeip.UseFakeIP && action != fakeip.UseRealIP {
+-			return nil, fmt.Errorf("dns.fake-ip-filter[%d] [%s] error: invalid action '%s', must be 'fake-ip' or 'real-ip'", idx, line, action)
+-		}
+-
+-		if tp == "RULE-SET" {
+-			if rp, ok := ruleProviders[payload]; !ok {
+-				return nil, fmt.Errorf("dns.fake-ip-filter[%d] [%s] error: rule-set '%s' not found", idx, line, payload)
+-			} else {
+-				switch rp.Behavior() {
+-				case P.IPCIDR:
+-					return nil, fmt.Errorf("dns.fake-ip-filter[%d] [%s] error: rule-set behavior is %s, must be domain or classical", idx, line, rp.Behavior())
+-				case P.Classical:
+-					log.Warnln("%s provider is %s, only matching domain rules in fake-ip-filter", rp.Name(), rp.Behavior())
+-				default:
+-				}
+-			}
+-		}
+-
+-		parsed, err := R.ParseRule(tp, payload, action, params, nil)
+-		if err != nil {
+-			return nil, fmt.Errorf("dns.fake-ip-filter[%d] [%s] error: %w", idx, line, err)
+-		}
+-
+-		if !isDomainRule(parsed.RuleType()) && parsed.RuleType() != C.MATCH {
+-			return nil, fmt.Errorf("dns.fake-ip-filter[%d] [%s] error: rule type '%s' not supported, only domain-based rules allowed", idx, line, tp)
+-		}
+-
+-		rules = append(rules, parsed)
+-	}
+-
+-	return rules, nil
+-}
+-
+-func isDomainRule(rt C.RuleType) bool {
+-	switch rt {
+-	case C.Domain, C.DomainSuffix, C.DomainKeyword, C.DomainRegex, C.DomainWildcard, C.GEOSITE, C.RuleSet:
+-		return true
+-	default:
+-		return false
+-	}
+ }
+ 
+ func parseAuthentication(rawRecords []string) []auth.AuthUser {
+--- a/dns/enhancer.go
++++ b/dns/enhancer.go
+@@ -1,106 +1,40 @@
+ package dns
+ 
+ import (
+-	"errors"
+ 	"net/netip"
+ 
+ 	"github.com/metacubex/mihomo/common/lru"
+-	"github.com/metacubex/mihomo/component/fakeip"
+ 	C "github.com/metacubex/mihomo/constant"
+ )
+ 
+ type ResolverEnhancer struct {
+-	ipv6          bool
+-	mode          C.DNSMode
+-	fakeIPPool    *fakeip.Pool
+-	fakeIPPool6   *fakeip.Pool
+-	fakeIPSkipper *fakeip.Skipper
+-	fakeIPTTL     int
+-	mapping       *lru.LruCache[netip.Addr, string]
+-	useHosts      bool
++	ipv6     bool
++	mode     C.DNSMode
++	mapping  *lru.LruCache[netip.Addr, string]
++	useHosts bool
+ }
+ 
+ func (h *ResolverEnhancer) FakeIPEnabled() bool {
+-	return h.mode == C.DNSFakeIP
++	return false
+ }
+ 
+ func (h *ResolverEnhancer) MappingEnabled() bool {
+-	return h.mode == C.DNSFakeIP || h.mode == C.DNSMapping
++	return h.mode == C.DNSMapping
+ }
+ 
+-func (h *ResolverEnhancer) IsExistFakeIP(ip netip.Addr) bool {
+-	if !h.FakeIPEnabled() {
+-		return false
+-	}
+-
+-	if pool := h.fakeIPPool; pool != nil {
+-		if pool.Exist(ip) {
+-			return true
+-		}
+-	}
+-
+-	if pool6 := h.fakeIPPool6; pool6 != nil {
+-		if pool6.Exist(ip) {
+-			return true
+-		}
+-	}
+-
++func (h *ResolverEnhancer) IsExistFakeIP(netip.Addr) bool {
+ 	return false
+ }
+ 
+-func (h *ResolverEnhancer) IsFakeIP(ip netip.Addr) bool {
+-	if !h.FakeIPEnabled() {
+-		return false
+-	}
+-
+-	if pool := h.fakeIPPool; pool != nil {
+-		if pool.IPNet().Contains(ip) && ip != pool.Gateway() && ip != pool.Broadcast() {
+-			return true
+-		}
+-	}
+-
+-	if pool6 := h.fakeIPPool6; pool6 != nil {
+-		if pool6.IPNet().Contains(ip) && ip != pool6.Gateway() && ip != pool6.Broadcast() {
+-			return true
+-		}
+-	}
+-
++func (h *ResolverEnhancer) IsFakeIP(netip.Addr) bool {
+ 	return false
+ }
+ 
+-func (h *ResolverEnhancer) IsFakeBroadcastIP(ip netip.Addr) bool {
+-	if !h.FakeIPEnabled() {
+-		return false
+-	}
+-
+-	if pool := h.fakeIPPool; pool != nil {
+-		if pool.Broadcast() == ip {
+-			return true
+-		}
+-	}
+-
+-	if pool6 := h.fakeIPPool6; pool6 != nil {
+-		if pool6.Broadcast() == ip {
+-			return true
+-		}
+-	}
+-
++func (h *ResolverEnhancer) IsFakeBroadcastIP(netip.Addr) bool {
+ 	return false
+ }
+ 
+ func (h *ResolverEnhancer) FindHostByIP(ip netip.Addr) (string, bool) {
+-	if pool := h.fakeIPPool; pool != nil {
+-		if host, existed := pool.LookBack(ip); existed {
+-			return host, true
+-		}
+-	}
+-
+-	if pool6 := h.fakeIPPool6; pool6 != nil {
+-		if host, existed := pool6.LookBack(ip); existed {
+-			return host, true
+-		}
+-	}
+-
+ 	if mapping := h.mapping; mapping != nil {
+ 		if host, existed := h.mapping.Get(ip); existed {
+ 			return host, true
+@@ -116,56 +50,20 @@
+ 	}
+ }
+ 
+-func (h *ResolverEnhancer) FlushFakeIP() error {
+-	var errs []error
+-	if pool := h.fakeIPPool; pool != nil {
+-		if err := pool.FlushFakeIP(); err != nil {
+-			errs = append(errs, err)
+-		}
+-	}
+-	if pool6 := h.fakeIPPool6; pool6 != nil {
+-		if err := pool6.FlushFakeIP(); err != nil {
+-			errs = append(errs, err)
+-		}
+-	}
+-	if len(errs) > 0 {
+-		return errors.Join(errs...)
+-	}
+-	return nil
+-}
++func (h *ResolverEnhancer) FlushFakeIP() error { return nil }
+ 
+ func (h *ResolverEnhancer) PatchFrom(o *ResolverEnhancer) {
+ 	if h.mapping != nil && o.mapping != nil {
+ 		o.mapping.CloneTo(h.mapping)
+ 	}
+-
+-	if h.fakeIPPool != nil && o.fakeIPPool != nil {
+-		h.fakeIPPool.CloneFrom(o.fakeIPPool)
+-	}
+-
+-	if h.fakeIPPool6 != nil && o.fakeIPPool6 != nil {
+-		h.fakeIPPool6.CloneFrom(o.fakeIPPool6)
+-	}
+ }
+ 
+-func (h *ResolverEnhancer) StoreFakePoolState() {
+-	if h.fakeIPPool != nil {
+-		h.fakeIPPool.StoreState()
+-	}
+-
+-	if h.fakeIPPool6 != nil {
+-		h.fakeIPPool6.StoreState()
+-	}
+-}
++func (h *ResolverEnhancer) StoreFakePoolState() {}
+ 
+ type EnhancerConfig struct {
+-	IPv6          bool
+-	EnhancedMode  C.DNSMode
+-	FakeIPPool    *fakeip.Pool
+-	FakeIPPool6   *fakeip.Pool
+-	FakeIPSkipper *fakeip.Skipper
+-	FakeIPTTL     int
+-	UseHosts      bool
++	IPv6         bool
++	EnhancedMode C.DNSMode
++	UseHosts     bool
+ }
+ 
+ func NewEnhancer(cfg EnhancerConfig) *ResolverEnhancer {
+@@ -176,15 +74,6 @@
+ 	}
+ 
+ 	if cfg.EnhancedMode != C.DNSNormal {
+-		e.fakeIPPool = cfg.FakeIPPool
+-		if cfg.IPv6 {
+-			e.fakeIPPool6 = cfg.FakeIPPool6
+-		}
+-		e.fakeIPSkipper = cfg.FakeIPSkipper
+-		e.fakeIPTTL = cfg.FakeIPTTL
+-		if e.fakeIPTTL < 1 {
+-			e.fakeIPTTL = 1
+-		}
+ 		e.mapping = lru.New(lru.WithSize[netip.Addr, string](4096))
+ 	}
+ 
+--- a/dns/middleware.go
++++ b/dns/middleware.go
+@@ -6,7 +6,6 @@
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/lru"
+-	"github.com/metacubex/mihomo/component/fakeip"
+ 	"github.com/metacubex/mihomo/component/resolver"
+ 	C "github.com/metacubex/mihomo/constant"
+ 	icontext "github.com/metacubex/mihomo/context"
+@@ -146,56 +145,6 @@
+ 	}
+ }
+ 
+-func withFakeIP(skipper *fakeip.Skipper, fakePool *fakeip.Pool, fakePool6 *fakeip.Pool, fakeIPTTL int) middleware {
+-	return func(next handler) handler {
+-		return func(ctx *icontext.DNSContext, r *D.Msg) (*D.Msg, error) {
+-			q := r.Question[0]
+-
+-			host := strings.TrimRight(q.Name, ".")
+-			if skipper.ShouldSkipped(host) {
+-				return next(ctx, r)
+-			}
+-
+-			var rr D.RR
+-			switch q.Qtype {
+-			case D.TypeA:
+-				if fakePool == nil {
+-					return handleMsgWithEmptyAnswer(r), nil
+-				}
+-				ip := fakePool.Lookup(host)
+-				rr = &D.A{
+-					Hdr: D.RR_Header{Name: q.Name, Rrtype: D.TypeA, Class: D.ClassINET, Ttl: dnsDefaultTTL},
+-					A:   ip.AsSlice(),
+-				}
+-			case D.TypeAAAA:
+-				if fakePool6 == nil {
+-					return handleMsgWithEmptyAnswer(r), nil
+-				}
+-				ip := fakePool6.Lookup(host)
+-				rr = &D.AAAA{
+-					Hdr:  D.RR_Header{Name: q.Name, Rrtype: D.TypeAAAA, Class: D.ClassINET, Ttl: dnsDefaultTTL},
+-					AAAA: ip.AsSlice(),
+-				}
+-			case D.TypeSVCB, D.TypeHTTPS:
+-				return handleMsgWithEmptyAnswer(r), nil
+-			default:
+-				return next(ctx, r)
+-			}
+-
+-			msg := r.Copy()
+-			msg.Answer = []D.RR{rr}
+-
+-			ctx.SetType(icontext.DNSTypeFakeIP)
+-			setMsgTTL(msg, uint32(fakeIPTTL))
+-			msg.SetRcode(r, D.RcodeSuccess)
+-			msg.Authoritative = true
+-			msg.RecursionAvailable = true
+-
+-			return msg, nil
+-		}
+-	}
+-}
+-
+ func withResolver(resolver resolver.Resolver, ipv6 bool) handler {
+ 	return func(ctx *icontext.DNSContext, r *D.Msg) (*D.Msg, error) {
+ 		ctx.SetType(icontext.DNSTypeRaw)
+@@ -237,10 +186,6 @@
+ 		middlewares = append(middlewares, withHosts(mapper.mapping))
+ 	}
+ 
+-	if mapper.mode == C.DNSFakeIP {
+-		middlewares = append(middlewares, withFakeIP(mapper.fakeIPSkipper, mapper.fakeIPPool, mapper.fakeIPPool6, mapper.fakeIPTTL))
+-	}
+-
+ 	if mapper.mode != C.DNSNormal {
+ 		middlewares = append(middlewares, withMapping(mapper.mapping))
+ 	}
+--- a/hub/executor/executor.go
++++ b/hub/executor/executor.go
+@@ -285,13 +285,9 @@
+ 		CacheMaxSize:         c.CacheMaxSize,
+ 	})
+ 	m := dns.NewEnhancer(dns.EnhancerConfig{
+-		IPv6:          ipv6,
+-		EnhancedMode:  c.EnhancedMode,
+-		FakeIPPool:    c.FakeIPPool,
+-		FakeIPPool6:   c.FakeIPPool6,
+-		FakeIPSkipper: c.FakeIPSkipper,
+-		FakeIPTTL:     c.FakeIPTTL,
+-		UseHosts:      c.UseHosts,
++		IPv6:         ipv6,
++		EnhancedMode: c.EnhancedMode,
++		UseHosts:     c.UseHosts,
+ 	})
+ 
+ 	// reuse cache of old host mapper
